@@ -1,4 +1,4 @@
-name: Build and Push Docker Image to ECR
+name: Build, Push and Deploy React Application
 
 on:
   push:
@@ -11,26 +11,12 @@ permissions:
 
 jobs:
   build-and-push:
-    name: Build and Push to AWS ECR
+    name: Build, Push to ECR and Deploy to EC2
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
-
-      - name: Diagnose GitHub OIDC claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            core.info(`OIDC iss: ${payload.iss}`);
-            core.info(`OIDC aud: ${JSON.stringify(payload.aud)}`);
-            core.info(`OIDC sub: ${payload.sub}`);
-
 
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -39,10 +25,11 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Login to Amazon ECR
-        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
@@ -51,3 +38,153 @@ jobs:
           tags: |
             316356967320.dkr.ecr.us-east-1.amazonaws.com/hello-react:latest
             316356967320.dkr.ecr.us-east-1.amazonaws.com/hello-react:${{ github.sha }}
+
+      - name: Deploy application to EC2 through SSM
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -e
+
+          REGISTRY="316356967320.dkr.ecr.us-east-1.amazonaws.com"
+          IMAGE="$REGISTRY/hello-react:$IMAGE_TAG"
+
+          DEPLOY_SCRIPT=$(cat <<EOF
+          set -e
+          REGISTRY="$REGISTRY"
+          IMAGE="$IMAGE"
+          CONTAINER="hello-react-container"
+          PREVIOUS="hello-react-container-previous"
+
+          OLD_MOVED=false
+          NEW_STARTED=false
+
+          rollback() {
+            STATUS=\$?
+
+            if [ "\$STATUS" -ne 0 ]; then
+              echo "Deployment failed. Starting rollback..."
+
+              if [ "\$NEW_STARTED" = true ]; then
+                docker rm -f "\$CONTAINER" 2>/dev/null || true
+              fi
+
+              if [ "\$OLD_MOVED" = true ]; then
+                docker rename "\$PREVIOUS" "\$CONTAINER"
+                docker start "\$CONTAINER"
+                echo "Previous container restored."
+              else
+                echo "No previous container was moved."
+              fi
+            fi
+
+            exit "\$STATUS"
+          }
+
+          trap rollback EXIT
+
+          echo "Logging in to ECR..."
+
+          aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "\$REGISTRY"
+
+          echo "Pulling new Docker image..."
+
+          docker pull "\$IMAGE"
+
+          echo "Checking existing container..."
+
+          if docker inspect "\$CONTAINER" >/dev/null 2>&1; then
+
+            docker rm -f "\$PREVIOUS" 2>/dev/null || true
+
+            docker rename "\$CONTAINER" "\$PREVIOUS"
+
+            OLD_MOVED=true
+
+            docker stop "\$PREVIOUS"
+
+            echo "Previous container preserved."
+          fi
+
+          echo "Starting new container..."
+          NEW_STARTED=true
+          docker run -d \
+            --name "\$CONTAINER" \
+            --restart unless-stopped \
+            -p 80:80 \
+            "\$IMAGE"
+
+          echo "Checking application health..."
+
+          sleep 5
+
+          curl -fsS http://localhost/ > /dev/null
+
+          echo "Health check passed."
+
+          trap - EXIT
+
+          echo "Removing previous container..."
+
+          docker rm -f "\$PREVIOUS" 2>/dev/null || true
+
+          echo "Deployment successful: \$IMAGE"
+          EOF
+          )
+
+          echo "Validating deployment script syntax..."
+          printf '%s\n' "$DEPLOY_SCRIPT" | bash -n
+          echo "Deployment script syntax is valid."
+
+          PARAMETERS=$(jq -n --arg command "$DEPLOY_SCRIPT" '{commands: [$command]}')
+
+          echo "Sending deployment command to EC2..."
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy React application from ECR" \
+            --parameters "$PARAMETERS" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for i in {1..60}; do
+
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --query "StandardOutputContent" \
+                --output text
+
+              exit 0
+            fi
+
+            if [[ "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
+
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --output json
+
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "Deployment timed out while waiting for SSM."
+
+          exit 1
